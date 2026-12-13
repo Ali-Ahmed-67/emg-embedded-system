@@ -18,7 +18,6 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include <stdio.h> // needed to convert ADC values to string
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -33,6 +32,18 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 
+#define SAMPLES_PER_BLOCK  50U
+
+#define SYNC_BYTE_1        0xAAU
+#define SYNC_BYTE_2        0x55U
+
+#define SEQ_OFFSET         2U
+#define RAW_OFFSET         6U
+#define PROC_OFFSET        106U
+#define CRC_OFFSET         206U
+
+#define PACKET_SIZE        208U
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -42,24 +53,134 @@
 
 /* Private variables ---------------------------------------------------------*/
 ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
+
+TIM_HandleTypeDef htim2;
+TIM_HandleTypeDef htim3;
 
 UART_HandleTypeDef huart2;
 
 /* USER CODE BEGIN PV */
+
+uint16_t raw_buffer[100];
+
+int16_t processed_buffer[SAMPLES_PER_BLOCK] = {0};
+
+uint8_t tx_buffer[PACKET_SIZE];
+
+volatile uint32_t sequence_number = 0;
+
+uint32_t uart_error_count = 0;
+uint32_t dropped_block_count = 0;
 
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_USART2_UART_Init(void);
+static void MX_TIM2_Init(void);
+static void MX_TIM3_Init(void);
 /* USER CODE BEGIN PFP */
+
+void transmit_samples(uint16_t *samples, uint16_t count);
 
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
+
+
 /* USER CODE BEGIN 0 */
+
+uint16_t calculate_crc16(const uint8_t *data, uint16_t length)
+{
+    uint16_t crc = 0xFFFF;
+
+    for (uint16_t i = 0; i < length; i++)
+    {
+        crc ^= (uint16_t)data[i] << 8;
+
+        for (uint8_t bit = 0; bit < 8; bit++)
+        {
+            if (crc & 0x8000)
+            {
+                crc = (crc << 1) ^ 0x1021;
+            }
+            else
+            {
+                crc = crc << 1;
+            }
+        }
+    }
+
+    return crc;
+}
+
+
+void write_uint16_le(uint8_t *destination, uint16_t value)
+{
+    destination[0] = value & 0xFF;
+    destination[1] = (value >> 8) & 0xFF;
+}
+
+
+void write_uint32_le(uint8_t *destination, uint32_t value)
+{
+    destination[0] = value & 0xFF;
+    destination[1] = (value >> 8) & 0xFF;
+    destination[2] = (value >> 16) & 0xFF;
+    destination[3] = (value >> 24) & 0xFF;
+}
+
+
+void build_packet(
+    const uint16_t *raw_samples,
+    const int16_t *processed_samples,
+    uint32_t block_sequence)
+{
+    // SYNC
+    tx_buffer[0] = SYNC_BYTE_1;
+    tx_buffer[1] = SYNC_BYTE_2;
+
+    // Sequence number
+    write_uint32_le(
+        &tx_buffer[SEQ_OFFSET],
+        block_sequence
+    );
+
+    // Raw samples
+    for (uint16_t i = 0; i < SAMPLES_PER_BLOCK; i++)
+    {
+        write_uint16_le(
+            &tx_buffer[RAW_OFFSET + 2*i],	// each sample is 2 bytes long, therefore we increment the pointer by 2 for each sample when writing to it
+            raw_samples[i]
+        );
+    }
+
+    // Processed samples
+    for (uint16_t i = 0; i < SAMPLES_PER_BLOCK; i++)
+    {
+        write_uint16_le(
+            &tx_buffer[PROC_OFFSET + 2*i],
+            (uint16_t)processed_samples[i]	// convert type to unsigned integer, then convert back at receiver
+        );
+    }
+
+    // CRC calculation
+    uint16_t crc = calculate_crc16(
+        &tx_buffer[SEQ_OFFSET],
+        CRC_OFFSET - SEQ_OFFSET
+    );
+
+    // Append CRC
+    write_uint16_le(
+        &tx_buffer[CRC_OFFSET],
+        crc
+    );
+}
+
 
 /* USER CODE END 0 */
 
@@ -92,9 +213,22 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_ADC1_Init();
   MX_USART2_UART_Init();
+  MX_TIM2_Init();
+  MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
+
+
+  uint32_t last_sequence_number = 0;
+
+  HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);
+
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)raw_buffer, 100);
+
+  HAL_TIM_Base_Start(&htim2);
+
 
   /* USER CODE END 2 */
 
@@ -104,24 +238,51 @@ int main(void)
   {
     /* USER CODE END WHILE */
 
-	  HAL_ADC_Start(&hadc1); // start ADC1 conversion
-	  if (HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK) // checks if the ADC has has converted the analogue voltage successfully
-	  {
-	      uint32_t adc_value = HAL_ADC_GetValue(&hadc1); // reads the 12-bit value from the ADC data register
-	      char message[32];
-	      int len = snprintf(message, sizeof(message), "%lu\r\n", (unsigned long)adc_value); // converts ADC result to ASCII characters and stores the buffer in the message[32] array
-	      // this function also returns the length of the written buffer
-	      if (len > 0 && (size_t)len < sizeof(message)) // makes sure that the length of the buffer is correct
-	      {
-	          HAL_UART_Transmit(&huart2,
-	                            (uint8_t *)message, //  converts char pointer to uint8_t pointer
-	                            (uint16_t)len, // converts int to uint16_t
-	                            100); // this is the timeout length in ms
-	      }
-	  }
-	  HAL_ADC_Stop(&hadc1); // stop ADC conversion
-	  HAL_Delay(10); // in theory this gives a sampling frequency of 100 Hz, however the true value will be lower as the ADC conversion takes time
     /* USER CODE BEGIN 3 */
+	  uint32_t current_sequence = sequence_number;
+	      if (current_sequence != last_sequence_number)
+	      {
+
+	          uint32_t new_blocks =	current_sequence - last_sequence_number;
+
+	          if (new_blocks > 1)
+	          {
+	              dropped_block_count += new_blocks - 1; 	// detects if more than 1 block of samples has been processed since the last time
+	          }												// the loop ran. If so, then discard the older ones and work with current block
+
+	          last_sequence_number = current_sequence;
+
+	          uint32_t block_sequence = current_sequence - 1;	// sequence number in packet
+
+	          uint16_t offset =	(block_sequence % 2) * SAMPLES_PER_BLOCK;	// uses mod 2 arithmetic to determine which half of the block
+	          	  	  	  	  	  	  	  	  	  	  	  	  	  	  	  	// of samples is to be transmitted
+	          // Construct packet
+	          build_packet(
+	              &raw_buffer[offset],
+	              processed_buffer,
+	              block_sequence
+	          );
+
+	          // Discard packet if DMA advanced during construction
+	          if (sequence_number != current_sequence)
+	          {
+	              dropped_block_count++;
+	              continue; // skips transmission and returns to start of loop to address new block of samples
+	          }
+
+	          // Transmit packet
+	          HAL_StatusTypeDef status = HAL_UART_Transmit(
+	              &huart2,
+	              tx_buffer,
+	              PACKET_SIZE,
+	              15
+	          );
+
+	          if (status != HAL_OK)
+	          {
+	              uart_error_count++;
+	          }
+	      }
   }
   /* USER CODE END 3 */
 }
@@ -193,11 +354,11 @@ static void MX_ADC1_Init(void)
   hadc1.Init.ScanConvMode = DISABLE;
   hadc1.Init.ContinuousConvMode = DISABLE;
   hadc1.Init.DiscontinuousConvMode = DISABLE;
-  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
-  hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
   hadc1.Init.NbrOfConversion = 1;
-  hadc1.Init.DMAContinuousRequests = DISABLE;
+  hadc1.Init.DMAContinuousRequests = ENABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
   {
@@ -220,6 +381,110 @@ static void MX_ADC1_Init(void)
 }
 
 /**
+  * @brief TIM2 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM2_Init(void)
+{
+
+  /* USER CODE BEGIN TIM2_Init 0 */
+
+  /* USER CODE END TIM2_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+
+  /* USER CODE BEGIN TIM2_Init 1 */
+
+  /* USER CODE END TIM2_Init 1 */
+  htim2.Instance = TIM2;
+  htim2.Init.Prescaler = 15;
+  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim2.Init.Period = 499;
+  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM2_Init 2 */
+
+  /* USER CODE END TIM2_Init 2 */
+
+}
+
+/**
+  * @brief TIM3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_TIM3_Init(void)
+{
+
+  /* USER CODE BEGIN TIM3_Init 0 */
+
+  /* USER CODE END TIM3_Init 0 */
+
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
+  TIM_MasterConfigTypeDef sMasterConfig = {0};
+  TIM_OC_InitTypeDef sConfigOC = {0};
+
+  /* USER CODE BEGIN TIM3_Init 1 */
+
+  /* USER CODE END TIM3_Init 1 */
+  htim3.Instance = TIM3;
+  htim3.Init.Prescaler = 159;
+  htim3.Init.CounterMode = TIM_COUNTERMODE_UP;
+  htim3.Init.Period = 999;
+  htim3.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+  htim3.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim3, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  if (HAL_TIM_PWM_Init(&htim3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sMasterConfig.MasterOutputTrigger = TIM_TRGO_RESET;
+  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htim3, &sMasterConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sConfigOC.OCMode = TIM_OCMODE_PWM1;
+  sConfigOC.Pulse = 500;
+  sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
+  sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
+  if (HAL_TIM_PWM_ConfigChannel(&htim3, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN TIM3_Init 2 */
+
+  /* USER CODE END TIM3_Init 2 */
+  HAL_TIM_MspPostInit(&htim3);
+
+}
+
+/**
   * @brief USART2 Initialization Function
   * @param None
   * @retval None
@@ -235,7 +500,7 @@ static void MX_USART2_UART_Init(void)
 
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
-  huart2.Init.BaudRate = 115200;
+  huart2.Init.BaudRate = 230400;
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;
@@ -249,6 +514,22 @@ static void MX_USART2_UART_Init(void)
   /* USER CODE BEGIN USART2_Init 2 */
 
   /* USER CODE END USART2_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA2_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA2_Stream0_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
 
 }
 
@@ -283,6 +564,25 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+
+void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc->Instance == ADC1)
+    {
+        sequence_number++;
+    }
+}
+
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
+{
+    if (hadc->Instance == ADC1)
+    {
+    	sequence_number++;
+    }
+}
+
+
+
 
 /* USER CODE END 4 */
 
